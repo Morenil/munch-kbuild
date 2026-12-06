@@ -1,0 +1,254 @@
+name: munch kprobe build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  KERNEL_SOURCE: ${{ github.workspace }}/kernel_source
+  TOOLCHAIN_DIR: ${{ github.workspace }}/toolchain
+  BASE_REPO: liyafe1997/kernel_xiaomi_sm8250_mod
+  BASE_REF: android15-lineage22-mod
+  DEVICE: munch
+  LOCALVERSION_SUFFIX: '-perf+'
+  TEMPLATE_REPO: Morenil/sukisu-nova-sm8250-ak3
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Maximize build space
+        uses: easimon/maximize-build-space@master
+        with:
+          root-reserve-mb: 8192
+          temp-reserve-mb: 2048
+          swap-size-mb: 8192
+          remove-dotnet: "true"
+          remove-android: "true"
+          remove-haskell: "true"
+          remove-codeql: "true"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison build-essential ccache cpio curl file flex \
+            libelf-dev libssl-dev make ninja-build python3 python3-dev u-boot-tools \
+            xz-utils zlib1g-dev libncurses-dev wget zip tree jq patch unzip clang lld llvm \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Download kernel source
+        run: |
+          mkdir -p "$KERNEL_SOURCE"
+          curl -fL --retry 3 -o /tmp/kernel.tar.gz \
+            "https://codeload.github.com/${BASE_REPO}/tar.gz/refs/heads/${BASE_REF}"
+          tar -xzf /tmp/kernel.tar.gz -C "$KERNEL_SOURCE" --strip-components=1
+          rm -f /tmp/kernel.tar.gz
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' "$KERNEL_SOURCE/Makefile"
+
+      - name: Cache toolchain
+        id: cache-toolchain
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.TOOLCHAIN_DIR }}
+          key: tc-clang12-r416183b-v1
+
+      - name: Download toolchain
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$TOOLCHAIN_DIR"
+          git clone --depth 1 -q https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b "$TOOLCHAIN_DIR/clang"
+          "$TOOLCHAIN_DIR/clang/bin/clang" --version | head -2
+
+      - name: Apply MIUI DTS panel patches
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/${{ env.TEMPLATE_REPO }}/main/miui/patch-dts.sh" -o /tmp/patch-dts.sh
+          bash /tmp/patch-dts.sh "$KERNEL_SOURCE"
+
+      - name: Install SukiSU-Nova (builtin)
+        run: |
+          cd "$KERNEL_SOURCE"
+          git clone --depth 1 -b builtin -q https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU
+          ( cd KernelSU && git log -1 --format='SukiSU-Nova commit: %H %s' )
+          ln -sfn ../KernelSU/kernel drivers/kernelsu
+          grep -q 'kernelsu' drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          KINC=KernelSU/kernel/kernel_includes.h
+          if grep -q '^#include <linux/static_call.h>$' "$KINC"; then
+            sed -i 's|^#include <linux/static_call.h>$|#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n#include <linux/static_call.h>\n#endif|' "$KINC"
+          fi
+          if grep -q '^#include <linux/hex.h>$' "$KINC"; then
+            sed -i 's|^#include <linux/hex.h>$|#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0)\n#include <linux/hex.h>\n#endif|' "$KINC"
+          fi
+          if ! grep -q 'KSU_COMPAT_NOFAULT_STRNCPY' "$KINC"; then
+            printf '\n#if !defined(KSU_HAS_STRNCPY_FROM_USER_NOFAULT)\n' >> "$KINC"
+            printf 'static inline long ksu_compat_nofault_strncpy(void *dst, const void __user *src, long count)\n{\n\treturn strncpy_from_user(dst, src, count);\n}\n' >> "$KINC"
+            printf '#define strncpy_from_user_nofault ksu_compat_nofault_strncpy\n#endif\n#define KSU_COMPAT_NOFAULT_STRNCPY 1\n' >> "$KINC"
+          fi
+          sed -i 's|if (!access_ok(u64_to_user_ptr(cmd.result_code), sizeof(result))) return -EFAULT;|if (!access_ok(VERIFY_WRITE, u64_to_user_ptr(cmd.result_code), sizeof(result))) return -EFAULT;|' KernelSU/kernel/extension/kpm/kpm.c
+
+      - name: Apply SUSFS 2.4.0 + devpts strip
+        run: |
+          cd "$KERNEL_SOURCE"
+          # kernel_source 在 checkout 仓库里 -> 先删父仓库 .git，否则 git apply 会静默跳过所有文件
+          rm -rf "$GITHUB_WORKSPACE/.git"
+          curl -fsSL "https://raw.githubusercontent.com/${{ env.TEMPLATE_REPO }}/main/susfs/susfs-2.4.0-liyafe.patch" -o /tmp/susfs.patch
+          git apply -p1 --whitespace=nowarn --verbose /tmp/susfs.patch
+          if grep -q 'ksu_handle_devpts' drivers/tty/pty.c; then
+            curl -fsSL "https://raw.githubusercontent.com/${{ env.TEMPLATE_REPO }}/main/susfs/strip-ksu-devpts.patch" -o /tmp/devpts.patch
+            git apply -p1 --whitespace=nowarn /tmp/devpts.patch
+          fi
+          echo '--- sanity ---'
+          grep -q 'ksu_handle_execveat' fs/exec.c || { echo 'ERROR: in-tree execve hook missing'; exit 1; }
+          if grep -q 'ksu_handle_devpts' drivers/tty/pty.c; then echo 'ERROR: devpts hook left'; exit 1; fi
+          if grep -rn 'INODE_STATE_SUS_PATH\|TASK_STRUCT_NON_ROOT_USER_APP_PROC\|susfs_task_state' fs/dcache.c fs/namei.c fs/readdir.c fs/stat.c fs/statfs.c fs/notify/fdinfo.c fs/proc/fd.c; then
+            echo 'ERROR: 1.5.7 leftovers'; exit 1
+          fi
+          grep -m1 'SUSFS_VERSION' include/linux/susfs.h
+
+      - name: Configure
+        run: |
+          cd "$KERNEL_SOURCE"
+          export PATH="$TOOLCHAIN_DIR/clang/bin:$PATH"
+          MAKE_ARGS="ARCH=arm64 SUBARCH=arm64 O=out CC=clang \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+            CLANG_TRIPLE=aarch64-linux-gnu-"
+          echo "MAKE_ARGS=$MAKE_ARGS" >> $GITHUB_ENV
+          echo "KCFLAGS=-Wno-error" >> $GITHUB_ENV
+
+          rm -f localversion* .version
+          sed -i 's/^SUBLEVEL = 325$/SUBLEVEL = 157/' Makefile
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile
+
+          make $MAKE_ARGS -j$(nproc) ${DEVICE}_defconfig
+
+          # ---- MIUI 配置块（照抄 liyafe build.sh MIUI 段）----
+          scripts/config --file out/.config \
+            --set-str STATIC_USERMODEHELPER_PATH /system/bin/micd \
+            -e PERF_CRITICAL_RT_TASK -e SF_BINDER -e OVERLAY_FS -d DEBUG_FS \
+            -e MIGT -e MIGT_ENERGY_MODEL -e MIHW -e PACKAGE_RUNTIME_INFO \
+            -e BINDER_OPT -e KPERFEVENTS -e MILLET -e PERF_HUMANTASK \
+            -d LTO_CLANG -d LOCALVERSION_AUTO -e XIAOMI_MIUI -d MI_MEMORY_SYSFS \
+            -e TASK_DELAY_ACCT -e MIUI_ZRAM_MEMORY_TRACKING -e MI_FRAGMENTION \
+            -e PERF_HELPER -e BOOTUP_RECLAIM -e MI_RECLAIM -e RTMM
+
+          # ---- KernelSU：CONFIG_KPROBES 必须开（Nova 的 reboot-kprobe 握手要用）----
+          scripts/config --file out/.config -e KSU -d KPM -d KSU_DEBUG -e KPROBES
+          scripts/config --file out/.config \
+            -e KSU_SUSFS -e KSU_SUSFS_INLINE_HOOK \
+            -e KSU_SUSFS_SUS_PATH -e KSU_SUSFS_SUS_MOUNT -e KSU_SUSFS_SUS_KSTAT \
+            -e KSU_SUSFS_SPOOF_UNAME -e KSU_SUSFS_ENABLE_LOG \
+            -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+            -e KSU_SUSFS_OPEN_REDIRECT -e KSU_SUSFS_SUS_MAP -e KSU_SUSFS_PRIORITY_UID_FILTER
+
+          scripts/config --file out/.config -d LOCALVERSION_AUTO --set-str LOCALVERSION "$LOCALVERSION_SUFFIX"
+          make $MAKE_ARGS olddefconfig
+          echo '--- key configs ---'
+          grep -E 'CONFIG_KSU|CONFIG_KPROBES|CONFIG_KPM|CONFIG_MILLET|CONFIG_MI_RECLAIM|CONFIG_LOCALVERSION|CONFIG_MODVERSIONS' out/.config | head -40
+
+      - name: Fix codec config.h lookups
+        run: |
+          cd "$KERNEL_SOURCE"
+          n=0
+          for d in techpack/audio/asoc/codecs/*/; do
+            if [ -f "$d/inc/config.h" ] && [ -d "$d/src" ] && [ ! -f "$d/src/config.h" ]; then
+              cp "$d/inc/config.h" "$d/src/config.h"; n=$((n+1))
+            fi
+          done
+          echo "copied $n codec config.h files"
+
+      - name: Compile kernel
+        run: |
+          cd "$KERNEL_SOURCE"
+          export PATH="$TOOLCHAIN_DIR/clang/bin:$PATH"
+          set +e
+          make $MAKE_ARGS -j$(nproc) Image 2>&1 | tee build.log
+          rc=${PIPESTATUS[0]}
+          echo "exit_status=$rc"
+          if [ $rc -ne 0 ]; then
+            grep -nE 'error:|undefined reference|Error [0-9]' build.log | head -60
+            exit 1
+          fi
+          ls -lh out/arch/arm64/boot/Image
+          strings out/arch/arm64/boot/Image | grep -m1 'Linux version'
+
+      - name: Verify build flags
+        run: |
+          cd "$KERNEL_SOURCE"
+          KREL=$(strings out/arch/arm64/boot/Image | grep -m1 -o 'Linux version [^ ]*' | awk '{print $3}')
+          echo "KERNEL_RELEASE=$KREL" >> $GITHUB_ENV
+          EXPECTED="4.19.157${LOCALVERSION_SUFFIX}"
+          [ "$KREL" = "$EXPECTED" ] || { echo "ERROR: version mismatch: got '$KREL' expected '$EXPECTED'"; exit 1; }
+          grep -q 'KPM is disabled' build.log || { echo 'ERROR: KPM enabled'; exit 1; }
+          grep -q 'SUSFS_VERSION: v2.4.0' build.log || { echo 'ERROR: susfs 2.4.0'; exit 1; }
+          grep -q 'KERNEL_TYPE: Non-GKI' build.log || { echo 'ERROR: not non-GKI'; exit 1; }
+          grep -q '^CONFIG_KSU=y' out/.config || { echo 'ERROR: KSU missing'; exit 1; }
+          grep -q '^CONFIG_KPROBES=y' out/.config || { echo 'ERROR: KPROBES missing'; exit 1; }
+          grep -q '^CONFIG_KSU_SUSFS=y' out/.config || { echo 'ERROR: SUSFS missing'; exit 1; }
+
+      - name: Package AK3
+        run: |
+          cd "$KERNEL_SOURCE"
+          KREL=$(strings out/arch/arm64/boot/Image | grep -m1 -o 'Linux version [^ ]*' | awk '{print $3}')
+          rm -rf /tmp/tpl; mkdir -p /tmp/tpl
+          curl -fL --retry 3 -o /tmp/tpl.tar.gz "https://codeload.github.com/${{ env.TEMPLATE_REPO }}/tar.gz/refs/heads/main"
+          tar -xzf /tmp/tpl.tar.gz -C /tmp/tpl --strip-components=1
+          rm -rf "$GITHUB_WORKSPACE/ak3v2"
+          cp -r /tmp/tpl/ak3v2 "$GITHUB_WORKSPACE/ak3v2"
+          AK3="$GITHUB_WORKSPACE/ak3v2"
+          chmod 755 "$AK3/META-INF/com/google/android/update-binary" "$AK3"/tools/* "$AK3/anykernel.sh"
+          mkdir -p "$AK3/kernels/miui"
+          cp out/arch/arm64/boot/Image "$AK3/kernels/miui/Image"
+          chmod 644 "$AK3/kernels/miui/Image"
+
+          echo 'IyMjIEFueUtlcm5lbDMgUmFtZGlzayBNb2QgU2NyaXB0CiMjIG9zbTBzaXMgQCB4ZGEtZGV2ZWxvcGVycwoKIyMjIEFueUtlcm5lbCBzZXR1cAojIGdsb2JhbCBwcm9wZXJ0aWVzCnByb3BlcnRpZXMoKSB7ICcKa2VybmVsLnN0cmluZz1tdW5jaCBNSVVJIE5vdmEyNDAgKFN1a2lTVS1Ob3ZhICsgU1VTRlMgMi40LjApCmRvLmRldmljZWNoZWNrPTAKZG8ubW9kdWxlcz0wCmRvLnN5c3RlbWxlc3M9MQpkby5jbGVhbnVwPTEKZG8uY2xlYW51cG9uYWJvcnQ9MApkZXZpY2UubmFtZTE9bXVuY2gKZGV2aWNlLm5hbWUyPW11bmNoaW4Kc3VwcG9ydGVkLnZlcnNpb25zPQpzdXBwb3J0ZWQucGF0Y2hsZXZlbHM9CnN1cHBvcnRlZC52ZW5kb3JwYXRjaGxldmVscz0KJzsgfSAjIGVuZCBwcm9wZXJ0aWVzCgoKIyMjIEFueUtlcm5lbCBpbnN0YWxsCiMgYm9vdCBzaGVsbCB2YXJpYWJsZXMKQkxPQ0s9Ym9vdDsKSVNfU0xPVF9ERVZJQ0U9YXV0bzsKUkFNRElTS19DT01QUkVTU0lPTj1hdXRvOwpQQVRDSF9WQk1FVEFfRkxBRz1hdXRvOwpOT19CTE9DS19ESVNQTEFZPTE7CgojIGltcG9ydCBmdW5jdGlvbnMvdmFyaWFibGVzIGFuZCBzZXR1cCBwYXRjaGluZyAtIHNlZSBmb3IgcmVmZXJlbmNlIChETyBOT1QgUkVNT1ZFKQouIHRvb2xzL2FrMy1jb3JlLnNoOwoKIyDmiZPljbDmo4DmtYvliLDnmoTmnLrlnosvUk9N77yM5L6/5LqO5o6S5p+l77yI5LiN5Lit5pat5Yi35py677yJCnVpX3ByaW50ICIgIC0+IGRldmljZTogJChnZXRwcm9wIHJvLnByb2R1Y3QuZGV2aWNlKSAvICQoZ2V0cHJvcCByby5wcm9kdWN0Lm1vZGVsKSI7CnVpX3ByaW50ICIgIC0+IGZsYXZvcjogJChmaWxlX2dldHByb3AgL3N5c3RlbS9idWlsZC5wcm9wIHJvLmJ1aWxkLmZsYXZvcikiOwoKIyDmnKwgemlwIOWPquW4piBrZXJuZWxzL21pdWnjgILljp/niYjohJrmnKzmjIkgcm8uYnVpbGQuZmxhdm9yIOWIpOaWre+8jOmdniBtaXNzaSovcXNzaSog5bCx5LyaCiMg5Y675om+IGtlcm5lbHMvYW9zcCDnhLblkI7nm7TmjqUgYWJvcnQg4oCU4oCUIOWIt+acuiBBcHAg5LuN5pi+56S64oCc5a6M5oiQ4oCd77yM5L2GIGJvb3Qg5YiG5Yy65rKh5Yqo77yMCiMg5YaF5qC46L+Y5piv5pen55qE77yM5LqO5pivIEtlcm5lbFNVIOaYvuekuuKAnOacquWuieijheKAneOAgui/memHjOaUueS4uuWbuuWumueUqCBtaXVpIOaWh+S7tu+8jOS4jeWGjSBhYm9ydOOAggpvcz0ibWl1aSI7CnVpX3ByaW50ICIgIC0+IHVzaW5nIGtlcm5lbCBzZXQ6IG1pdWkiOwoKaWYgWyAtZiAiJEFLSE9NRS9rZXJuZWxzL21pdWkvSW1hZ2UiIF07IHRoZW4KICAgIG12ICIkQUtIT01FL2tlcm5lbHMvbWl1aS9JbWFnZSIgIiRBS0hPTUUvSW1hZ2UiOwogICAgaWYgWyAtZiAiJEFLSE9NRS9rZXJuZWxzL21pdWkvZHRiIiBdOyB0aGVuCiAgICAgICAgbXYgIiRBS0hPTUUva2VybmVscy9taXVpL2R0YiIgIiRBS0hPTUUvZHRiIjsKICAgIGZpOwogICAgaWYgWyAtZiAiJEFLSE9NRS9rZXJuZWxzL21pdWkvZHRiby5pbWciIF07IHRoZW4KICAgICAgICBtdiAiJEFLSE9NRS9rZXJuZWxzL21pdWkvZHRiby5pbWciICIkQUtIT01FL2R0Ym8uaW1nIjsKICAgIGZpOwplbHNlCiAgICB1aV9wcmludCAiICAtPiBUaGVyZSBpcyBubyBrZXJuZWwgSW1hZ2UgaW4gdGhpcyB6aXAhIEFib3J0aW5nLi4uIjsKICAgIGV4aXQgMTsKZmk7CgojIGJvb3QgaW5zdGFsbApzcGxpdF9ib290OwoKZmxhc2hfYm9vdDsKaWYgWyAtZiAiJEFLSE9NRS9kdGJvLmltZyIgXTsgdGhlbgogICAgZmxhc2hfZ2VuZXJpYyBkdGJvOwpmaTsKIyMgZW5kIGJvb3QgaW5zdGFsbAo=' | base64 -d > "$AK3/anykernel.sh"
+          chmod 755 "$AK3/anykernel.sh"
+          ZIP="Kernel_MIUI_munch-NovaKprobe_${KREL}_AK3.zip"
+          cd "$AK3"
+          rm -f "$GITHUB_WORKSPACE/$ZIP"
+          zip -r -X "$GITHUB_WORKSPACE/$ZIP" . >/dev/null
+          cd "$GITHUB_WORKSPACE"
+          zip -T "$ZIP"
+          sha256sum "$ZIP" > "$ZIP.sha256"
+          cat "$ZIP.sha256"
+          cp "$KERNEL_SOURCE/out/.config" "$GITHUB_WORKSPACE/config-nova.txt"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AK3-NovaKprobe-${{ env.KERNEL_RELEASE }}
+          path: |
+            ${{ github.workspace }}/*.zip
+            ${{ github.workspace }}/*.sha256
+            ${{ github.workspace }}/config-*.txt
+
+      - name: Publish release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: munch-novakprobe-${{ env.KERNEL_RELEASE }}-${{ github.run_number }}
+          name: munch NovaKprobe ${{ env.KERNEL_RELEASE }}
+          body: |
+            SukiSU-Nova (public builtin) + SUSFS 2.4.0, CONFIG_KPROBES=y, 4.19.157-perf+
+          files: |
+            ${{ github.workspace }}/*.zip
+            ${{ github.workspace }}/*.sha256
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: buildlog-nova-${{ github.run_number }}
+          path: |
+            ${{ env.KERNEL_SOURCE }}/build.log
+            ${{ env.KERNEL_SOURCE }}/out/.config
+          if-no-files-found: warn
